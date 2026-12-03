@@ -417,7 +417,8 @@ category = "Retiros"
 
     def test_configured_ag_sqlite_imports_on_sync(self):
         ag = self.home / "ag.sqlite3"
-        with sqlite3.connect(ag) as connection:
+        connection = sqlite3.connect(ag)
+        try:
             connection.execute("""CREATE TABLE movements (
                 source_movement_id TEXT, classification TEXT, category TEXT, impact_kind TEXT,
                 ordinary_income_impact TEXT, description TEXT, confirmed INTEGER)""")
@@ -426,6 +427,9 @@ category = "Retiros"
                 ("72001", "yield", "Ingreso financiero", "none", "income", "Rendimiento", 1),
                 ("72004", "transfer_in", "Regalo", "expense", "income", "", 0),
             ])
+            connection.commit()
+        finally:
+            connection.close()
         (self.home / "ag.toml").write_text(f'path = "{ag.name}"\n', encoding="utf-8")
         synced = self.cli("sync", "--daily-csv", str(DAILY), "--month", "2026-04")
         self.assertIn("aplicadas a", synced)
