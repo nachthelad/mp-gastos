@@ -9,8 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 from .client import MercadoPagoClient, MercadoPagoError
-from .ledger import (classify_movement, daily_gap_count, database, import_classifications,
-                     import_reconciliations, import_reports, initialize, reclassify, reconcile, review_queue)
+from .ledger import (apply_configured_ag, classify_movement, daily_gap_count, database,
+                     import_classifications, import_reconciliations, import_reports, initialize, reclassify,
+                     reconcile, review_queue)
 from .report import money, monthly_data, monthly_report
 from .settlements import ARGENTINA, KINDS, load_issuers, load_rules, month_end
 from .sync import DEFAULT_WAIT, month_start, sync
@@ -31,8 +32,10 @@ def parser():
                         help="Import a daily settlement CSV (repeat for multiple files)")
     update.add_argument("--enrich", action="store_true", help="Look up missing payment details for local CSVs")
     cmds.add_parser("reclassify", help="Reapply rules to movements without a manual classification")
-    classifications = cmds.add_parser("import-classifications", help="Import manual classifications by source ID")
-    classifications.add_argument("path", type=Path, metavar="FILE")
+    classifications = cmds.add_parser(
+        "import-classifications", help="Import manual or AnalisisGastos classifications by movement ID")
+    classifications.add_argument("path", nargs="?", type=Path, metavar="FILE",
+                                 help="CSV or AnalisisGastos SQLite. Defaults to the file named in ag.toml")
     review = cmds.add_parser("review", help="List pending movements or classify one")
     review.add_argument("--id", type=int)
     review.add_argument("--kind", choices=KINDS)
@@ -91,6 +94,9 @@ def main(argv=None):
                     periods = results
                     if "pending" in results.values():
                         status_code = 2
+                ag_count = apply_configured_ag(db, args.home)
+                if ag_count is not None:
+                    print(f"Clasificaciones de AnalisisGastos aplicadas a {ag_count} movimiento(s).")
                 for period in sorted(periods):
                     count = daily_gap_count(db, period)
                     if count:
@@ -101,8 +107,11 @@ def main(argv=None):
                 count = reclassify(db, load_rules(args.home / "rules.toml"))
                 print(f"Movimientos reclasificados: {count}.")
             elif args.command == "import-classifications":
-                count = import_classifications(db, args.path)
-                print(f"Movimientos clasificados manualmente: {count}.")
+                count = import_classifications(db, args.path, home=args.home)
+                if args.path is None:
+                    print(f"Clasificaciones de AnalisisGastos aplicadas a {count} movimiento(s).")
+                else:
+                    print(f"Movimientos clasificados manualmente: {count}.")
             elif args.command == "review":
                 if args.id is None and args.kind is None and args.category is None:
                     rows = review_queue(db)

@@ -4,7 +4,35 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 
 from .ledger import daily_gap_count
+from .settlements import normalize
 from .sync import month_start
+
+_REIMBURSEMENT_WORDS = ("reintegro", "reembolso", "reimbursement")
+
+
+def _token(row, key):
+    return (row[key] or "").strip().casefold()
+
+
+def _is_reimbursement(row):
+    if row["kind"] == "yield" or row["amount"] <= 0:
+        return False
+    if _token(row, "income_impact") in {"reimbursement", "reintegro", "reembolso", "none"}:
+        return True
+    category = normalize(row["category"] or "")
+    kind = _token(row, "kind")
+    if category == "laboral":
+        return True
+    return any(word in category or word in kind for word in _REIMBURSEMENT_WORDS)
+
+
+def _non_personal(row):
+    """Work expenses and their reimbursements are outside personal expense and income."""
+    if row["kind"] == "yield":
+        return False
+    if _token(row, "spending_impact") == "none":
+        return True
+    return _is_reimbursement(row)
 
 
 def money(value):
@@ -18,19 +46,27 @@ def cell(value):
 def monthly_data(db, month, issuers=None):
     month_start(month)
     issuers = {str(key): name for key, name in (issuers or {}).items()}
-    account, cards, matched, categories, other = (Counter() for _ in range(5))
+    account, cards, matched, categories, other, non_personal = (Counter() for _ in range(6))
     pending = unknown = conflicts = 0
     groups = defaultdict(lambda: [0, 0])
+    neutral_sources = {row["source"] for row in db.execute(
+        "SELECT source FROM movements WHERE spending_impact = 'none' AND IFNULL(kind,'') != 'yield'")}
     for row in db.execute("""
         SELECT m.*, EXISTS(SELECT 1 FROM cards c WHERE c.id=m.source AND c.active) AS card
         FROM movements m WHERE substr(m.date,1,7)=?
     """, (month,)):
         kind, amount, code = row["kind"], row["amount"], row["currency"]
-        if row["card"] and amount < 0 and kind in (None, "purchase"):
+        impact = _token(row, "spending_impact")
+        if row["card"] and amount < 0 and kind in (None, "purchase") and not _non_personal(row):
             continue
-        if kind is None:
+        if kind is None or impact == "pending":
             pending += 1
-        elif kind in ("purchase", "fee", "refund"):
+        elif _non_personal(row):
+            non_personal[(code, kind, row["category"])] += amount
+        elif impact == "expense" or (not impact and kind in ("purchase", "fee")):
+            account[code] -= amount
+            categories[(code, row["category"])] -= amount
+        elif impact == "reduces_expense" or (not impact and kind == "refund"):
             account[code] -= amount
             categories[(code, row["category"])] -= amount
         else:
@@ -49,14 +85,16 @@ def monthly_data(db, month, issuers=None):
             linked = 0
         if not row["active"]:
             continue
-        group = groups[row["issuer"], code]
-        group[0] += 1
-        if paid is None:
-            unknown += 1
-        else:
-            group[1] += paid
-            cards[code] += paid
-            matched[code] += linked
+        personal = row["id"] not in neutral_sources
+        if personal:
+            group = groups[row["issuer"], code]
+            group[0] += 1
+            if paid is None:
+                unknown += 1
+            else:
+                group[1] += paid
+                cards[code] += paid
+                matched[code] += linked
         issuer = row["issuer"]
         card_rows.append({"payment": row["id"], "description": row["description"], "issuer_id": issuer,
                           "issuer": issuers.get(issuer, issuer), "currency": code,
@@ -74,6 +112,8 @@ def monthly_data(db, month, issuers=None):
                        for (code, category), value in sorted(categories.items())],
         "other_movements": [{"currency": code, "kind": kind, "category": category, "net_cents": value}
                             for (code, kind, category), value in sorted(other.items())],
+        "non_personal_movements": [{"currency": code, "kind": kind, "category": category, "net_cents": value}
+                                   for (code, kind, category), value in sorted(non_personal.items())],
         "issuers": [{"issuer_id": issuer, "issuer": issuers.get(issuer, issuer), "currency": code,
                      "count": count, "total_cents": value} for (issuer, code), (count, value) in sorted(groups.items())],
         "cards": card_rows,
@@ -106,6 +146,12 @@ def monthly_report(db, month, issuers=None):
         lines += ["", "## Otros movimientos de la cuenta", "",
                   "| Moneda | Tipo | Categoría | Neto |", "|---|---|---|---:|"]
         for r in data["other_movements"]:
+            lines.append(f"| {r['currency']} | {r['kind']} | {cell(r['category'])} | {money(r['net_cents'])} |")
+    if data["non_personal_movements"]:
+        lines += ["", "## Movimientos sin impacto personal", "",
+                  "No entran en el gasto de la cuenta ni se cuentan como ingreso.", "",
+                  "| Moneda | Tipo | Categoría | Neto |", "|---|---|---|---:|"]
+        for r in data["non_personal_movements"]:
             lines.append(f"| {r['currency']} | {r['kind']} | {cell(r['category'])} | {money(r['net_cents'])} |")
     lines += ["", "## Compras con tarjeta", "", "| Emisor | Moneda | Compras | Total conocido |",
               "|---|---|---:|---:|"]

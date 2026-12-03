@@ -5,6 +5,7 @@ import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 
+from .ag import ClassificationBatch, configured_ag_path, load_classification_file
 from .settlements import (DEFAULT_RULES, DETAIL_FIELDS, KINDS, cents, classify, currency, local_date, month_end,
                           movement_identity, parse_report)
 
@@ -14,7 +15,8 @@ CREATE TABLE IF NOT EXISTS monthly_reports (month TEXT PRIMARY KEY, end_at TEXT 
 """
 IMPORTED_CLASSIFICATIONS = """
 CREATE TABLE IF NOT EXISTS imported_classifications (
-    source TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL
+    source TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL,
+    spending_impact TEXT NOT NULL DEFAULT '', income_impact TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -29,7 +31,8 @@ CREATE TABLE IF NOT EXISTS movements (
     kind TEXT, category TEXT, reviewed INTEGER NOT NULL DEFAULT 0,
     external_reference TEXT NOT NULL DEFAULT '', payment_method_type TEXT NOT NULL DEFAULT '',
     counterparty TEXT NOT NULL DEFAULT '', impact_kind TEXT NOT NULL DEFAULT '',
-    report_origin INTEGER NOT NULL DEFAULT 0
+    report_origin INTEGER NOT NULL DEFAULT 0,
+    spending_impact TEXT NOT NULL DEFAULT '', income_impact TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS movement_source ON movements(source);
 CREATE TABLE IF NOT EXISTS cards (
@@ -67,6 +70,7 @@ def database(home, *, create=False):
             _upgrade_movements(db)
             if not create:
                 db.execute(IMPORTED_CLASSIFICATIONS)
+            _ensure_impact_columns(db)
             yield db
     finally:
         db.close()
@@ -90,6 +94,21 @@ def _upgrade_movements(db):
             (movement_identity(row, occurrences), row["id"]) for row in db.execute(
                 "SELECT id,source,date,event,amount,currency FROM movements ORDER BY id")
         ))
+
+
+def _ensure_impact_columns(db):
+    def names(table):
+        return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+
+    if names("movements"):
+        for column in ("spending_impact", "income_impact"):
+            if column not in names("movements"):
+                db.execute(f"ALTER TABLE movements ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+    if names("imported_classifications"):
+        for column in ("spending_impact", "income_impact"):
+            if column not in names("imported_classifications"):
+                db.execute(
+                    f"ALTER TABLE imported_classifications ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
 def import_report(db, payload, rules):
@@ -147,21 +166,33 @@ def import_reports(db, payloads, rules, *, daily=(), daily_month=None, monthly_e
                 for field in DETAIL_FIELDS:
                     row[field] = row[field] or existing[field]
                 row["report_origin"] |= existing["report_origin"]
-            manual = existing if existing and existing["reviewed"] else db.execute(
-                "SELECT kind,category FROM imported_classifications WHERE source=?", (row["source"],)
-            ).fetchone()
-            row["reviewed"] = int(manual is not None)
-            row["kind"], row["category"] = (manual["kind"], manual["category"]) if manual else classify(row, rules)
+            imported = db.execute(
+                "SELECT kind,category,spending_impact,income_impact FROM imported_classifications WHERE source=?",
+                (row["source"],)).fetchone()
+            manual = existing if existing and existing["reviewed"] else imported
+            if manual:
+                row["reviewed"] = 1
+                row["kind"], row["category"] = manual["kind"], manual["category"]
+                row["spending_impact"] = manual["spending_impact"]
+                row["income_impact"] = manual["income_impact"]
+            else:
+                row["reviewed"] = 0
+                row["kind"], row["category"] = classify(row, rules)
+                row["spending_impact"] = existing["spending_impact"] if existing else ""
+                row["income_impact"] = existing["income_impact"] if existing else ""
             db.execute("""
                 INSERT INTO movements(identity,source,date,event,amount,currency,description,external_reference,
-                                      payment_method_type,counterparty,impact_kind,report_origin,kind,category,reviewed)
+                                      payment_method_type,counterparty,impact_kind,report_origin,kind,category,reviewed,
+                                      spending_impact,income_impact)
                 VALUES (:identity,:source,:date,:event,:amount,:currency,:description,:external_reference,
-                        :payment_method_type,:counterparty,:impact_kind,:report_origin,:kind,:category,:reviewed)
+                        :payment_method_type,:counterparty,:impact_kind,:report_origin,:kind,:category,:reviewed,
+                        :spending_impact,:income_impact)
                 ON CONFLICT(identity) DO UPDATE SET description=excluded.description,
                     external_reference=excluded.external_reference, payment_method_type=excluded.payment_method_type,
                     counterparty=excluded.counterparty, impact_kind=excluded.impact_kind,
                     report_origin=excluded.report_origin,
-                    kind=excluded.kind, category=excluded.category, reviewed=excluded.reviewed
+                    kind=excluded.kind, category=excluded.category, reviewed=excluded.reviewed,
+                    spending_impact=excluded.spending_impact, income_impact=excluded.income_impact
             """, row)
     return months
 
@@ -203,36 +234,50 @@ def classify_movement(db, movement, kind, category):
             raise ValueError("Unknown movement ID.")
 
 
-def import_classifications(db, path):
-    """Apply and remember a manual classification for each imported source ID."""
-    with path.open(encoding="utf-8-sig", newline="") as stream, db:
-        reader = csv.DictReader(stream, strict=True)
-        if sorted(reader.fieldnames or []) != ["category", "kind", "source_id"]:
-            raise ValueError("Expected source_id,kind,category headers.")
+def import_classifications(db, path=None, *, home=None):
+    """Apply and remember manual classifications. A missing path reads ag.toml."""
+    if path is None:
+        if home is None or (path := configured_ag_path(home)) is None:
+            raise ValueError("Expected a classifications file or ag.toml with a path.")
+    return _apply_classifications(db, load_classification_file(path))
+
+
+def apply_configured_ag(db, home):
+    """Import AnalisisGastos when ag.toml names a file. None means it is not configured."""
+    path = configured_ag_path(home)
+    if path is None:
+        return None
+    return import_classifications(db, path)
+
+
+def _apply_classifications(db, batch):
+    if not isinstance(batch, ClassificationBatch):
+        raise ValueError("Expected a classification batch.")
+    with db:
         db.execute("BEGIN IMMEDIATE")
-        seen = {}
         count = 0
-        for row in reader:
-            line = reader.line_num
-            if None in row or any(value is None or not value.strip() for value in row.values()):
-                raise ValueError(f"Line {line}: expected a value in every column.")
-            source, kind, category = (row[field].strip() for field in ("source_id", "kind", "category"))
-            if kind not in KINDS:
-                raise ValueError(f"Line {line}: unknown classification kind.")
-            if source in seen:
-                if seen[source] != (kind, category):
-                    raise ValueError(f"Line {line}: conflicting classifications for the same source ID.")
-                continue
-            result = db.execute("UPDATE movements SET kind=?, category=?, reviewed=1 WHERE source=?",
-                                (kind, category, source))
-            if not result.rowcount:
-                raise ValueError(f"Line {line}: unknown source ID.")
-            seen[source] = kind, category
+        for item in batch.rows:
+            movement = ["kind=?", "category=?", "reviewed=1"]
+            params = [item.kind, item.category]
+            stored = ["kind=excluded.kind", "category=excluded.category"]
+            if item.spending_impact is not None:
+                movement.append("spending_impact=?")
+                params.append(item.spending_impact)
+                stored.append("spending_impact=excluded.spending_impact")
+            if item.income_impact is not None:
+                movement.append("income_impact=?")
+                params.append(item.income_impact)
+                stored.append("income_impact=excluded.income_impact")
+            params.append(item.source)
+            result = db.execute(f"UPDATE movements SET {', '.join(movement)} WHERE source=?", params)
+            db.execute(f"""
+                INSERT INTO imported_classifications(source,kind,category,spending_impact,income_impact)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET {', '.join(stored)}
+            """, (item.source, item.kind, item.category, item.spending_impact or "", item.income_impact or ""))
+            if not result.rowcount and batch.strict_unknown:
+                raise ValueError(f"Line {item.line}: unknown source ID.")
             count += result.rowcount
-        db.executemany("""
-            INSERT INTO imported_classifications(source,kind,category) VALUES (?,?,?)
-            ON CONFLICT(source) DO UPDATE SET kind=excluded.kind, category=excluded.category
-        """, ((source, kind, category) for source, (kind, category) in seen.items()))
     return count
 
 

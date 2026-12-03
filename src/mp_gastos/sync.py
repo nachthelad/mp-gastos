@@ -3,9 +3,10 @@
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from .client import CARD_TYPES, REPORT, MercadoPagoError, ready_files, report_task_id
-from .ledger import import_reports
+from .ledger import apply_configured_ag, import_reports
 from .settlements import ARGENTINA, REQUIRED, cents, currency, load_rules, local_date, month_end
 
 DEFAULT_WAIT = 180
@@ -166,6 +167,7 @@ def sync(db, client, month, *, months=1, rules_path, wait=DEFAULT_WAIT, now=None
         raise ValueError("Wait time must be nonnegative.")
     periods = list(windows(month, months, now or datetime.now(UTC)))
     rules = load_rules(rules_path)
+    apply_configured_ag(db, Path(rules_path).parent)
     payer = client.get_user_id()
     with db:
         db.execute("INSERT OR IGNORE INTO account VALUES(1,?)", (payer,))

@@ -351,3 +351,114 @@ category = "Retiros"
         batch.write_text(first + "71002,Cuota-2,11.45,ARS", encoding="utf-8")
         self.cli("reconcile", "--import", str(batch))
         self.assertEqual(self.db.execute("SELECT sum(amount) FROM statement_lines").fetchone()[0], 2345)
+
+    def test_account_money_stays_pending_and_yield_uses_posting_month_once(self):
+        payload = """SOURCE_ID;TRANSACTION_DATE;TRANSACTION_TYPE;SETTLEMENT_NET_AMOUNT;TRANSACTION_CURRENCY;DESCRIPTION;COUNTERPARTY;EXTERNAL_REFERENCE;PAYMENT_METHOD_TYPE;IMPACT_KIND
+91001;2026-12-01T00:30:00-03:00;SETTLEMENT;10.00;ARS;;;;account_money;loan_disbursement
+91002;2026-12-01T00:30:00-03:00;SETTLEMENT;12.00;ARS;;;;account_money;
+91003;2026-12-02T15:00:00-03:00;SETTLEMENT;-35434.78;ARS;Pago con dinero en cuenta;;;account_money;
+91004;2026-12-02T00:30:00-03:00;SETTLEMENT;169.09;ARS;;;;;
+92002;2027-01-01T00:30:00-03:00;SETTLEMENT;50.00;ARS;;;;;
+""".encode()
+        for _ in range(2):
+            import_report(self.db, payload, self.rules)
+        rows = {row["source"]: row for row in self.db.execute("SELECT * FROM movements")}
+        self.assertEqual(rows["91001"]["kind"], "transfer_in")
+        self.assertNotEqual(rows["91001"]["category"], "Servicios")
+        self.assertEqual(rows["91002"]["kind"], "yield")
+        self.assertEqual((rows["91003"]["kind"], rows["91003"]["category"]), (None, None))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM movements WHERE source='91004'").fetchone()[0], 1)
+        december = monthly_data(self.db, "2026-12")
+        january = monthly_data(self.db, "2027-01")
+        self.assertFalse(any(row["category"] == "Servicios" for row in december["categories"]))
+        self.assertIn({"currency": "ARS", "kind": "yield", "category": "Rendimientos", "net_cents": 16909 + 1200},
+                      december["other_movements"])
+        self.assertEqual(january["other_movements"], [
+            {"currency": "ARS", "kind": "yield", "category": "Rendimientos", "net_cents": 5000}])
+        self.assertGreaterEqual(december["pending_movements"], 1)
+
+    def test_ag_classifications_apply_idempotently_and_skip_pending(self):
+        self.cli("sync", "--daily-csv", str(DAILY), "--month", "2026-04")
+        batch = self.home / "ag.csv"
+        batch.write_text("""source_movement_id,classification,category,impact_kind,ordinary_income_impact,confirmed
+72005,purchase,Materiales,expense,none,1
+72005,purchase,Materiales,expense,none,si
+99999,purchase,Futuro,expense,,1
+72004,purchase,Descartado,pending,,1
+72002,withdrawal,Retiro,expense,,0
+""", encoding="utf-8")
+        for _ in range(2):
+            self.assertIn("manualmente: 1", self.cli("import-classifications", str(batch)))
+        self.assertIn("reclasificados: 0", self.cli("reclassify"))
+        row = self.db.execute("SELECT kind,category,reviewed,spending_impact,income_impact FROM movements "
+                              "WHERE source='72005'").fetchone()
+        self.assertEqual(tuple(row), ("purchase", "Materiales", 1, "expense", "none"))
+        untouched = self.db.execute("SELECT kind,category,reviewed FROM movements WHERE source='72004'").fetchone()
+        self.assertEqual(tuple(untouched), ("transfer_in", "Transferencias recibidas", 0))
+        kept = self.db.execute("SELECT kind,category,reviewed FROM movements WHERE source='72002'").fetchone()
+        self.assertEqual(tuple(kept), (None, None, 0))
+        remembered = self.db.execute("SELECT kind,category,spending_impact FROM imported_classifications "
+                                     "WHERE source='99999'").fetchone()
+        self.assertEqual(tuple(remembered), ("purchase", "Futuro", "expense"))
+        later = """SOURCE_ID;TRANSACTION_DATE;TRANSACTION_TYPE;SETTLEMENT_NET_AMOUNT;TRANSACTION_CURRENCY;DESCRIPTION
+99999;2026-04-19T12:00:00-03:00;SETTLEMENT;-4;ARS;Compra futura
+""".encode()
+        import_report(self.db, later, [])
+        arrived = self.db.execute("SELECT kind,category,spending_impact,reviewed FROM movements WHERE source='99999'").fetchone()
+        self.assertEqual(tuple(arrived), ("purchase", "Futuro", "expense", 1))
+        batch.write_text("source_movement_id,classification,category,impact_kind\n"
+                         "72005,purchase,Oficina,expense\n", encoding="utf-8")
+        self.cli("import-classifications", str(batch))
+        self.assertEqual(self.db.execute("SELECT category FROM movements WHERE source='72005'").fetchone()[0], "Oficina")
+        batch.write_text("source_movement_id,classification,category\n72005,purchase,Oficina\n"
+                         "72005,refund,Otra\n", encoding="utf-8")
+        self.cli("import-classifications", str(batch), expected=1)
+        self.assertEqual(self.db.execute("SELECT category FROM movements WHERE source='72005'").fetchone()[0], "Oficina")
+
+    def test_configured_ag_sqlite_imports_on_sync(self):
+        ag = self.home / "ag.sqlite3"
+        with sqlite3.connect(ag) as connection:
+            connection.execute("""CREATE TABLE movements (
+                source_movement_id TEXT, classification TEXT, category TEXT, impact_kind TEXT,
+                ordinary_income_impact TEXT, description TEXT, confirmed INTEGER)""")
+            connection.executemany("INSERT INTO movements VALUES (?,?,?,?,?,?,?)", [
+                ("72005", "purchase", "Materiales", "expense", "none", "Tornillos", 1),
+                ("72001", "yield", "Ingreso financiero", "none", "income", "Rendimiento", 1),
+                ("72004", "transfer_in", "Regalo", "expense", "income", "", 0),
+            ])
+        (self.home / "ag.toml").write_text(f'path = "{ag.name}"\n', encoding="utf-8")
+        synced = self.cli("sync", "--daily-csv", str(DAILY), "--month", "2026-04")
+        self.assertIn("aplicadas a", synced)
+        rows = {row["source"]: tuple(row) for row in self.db.execute(
+            "SELECT source,kind,category,spending_impact FROM movements WHERE source IN ('72005','72001','72004')")}
+        self.assertEqual(rows["72005"], ("72005", "purchase", "Materiales", "expense"))
+        self.assertEqual(rows["72001"][1:], ("yield", "Ingreso financiero", "none"))
+        self.assertNotEqual(rows["72004"][2], "Regalo")
+        self.assertIn("aplicadas a", self.cli("import-classifications"))
+
+    def test_laboral_and_reimbursements_are_outside_personal_totals(self):
+        stamp = "2026-12-02T12:00:00-03:00"
+        with self.db:
+            self.db.executemany("""INSERT INTO movements(
+                identity,source,date,event,amount,currency,description,kind,category,reviewed,
+                spending_impact,income_impact) VALUES (?,?,?,?,?,?,?,?,?,1,?,?)""", [
+                ("a", "laboral", stamp, "SETTLEMENT", -2000, "ARS", "Viaje", "purchase", "Laboral", "none", "none"),
+                ("b", "reintegro", stamp, "SETTLEMENT", 2000, "ARS", "Vuelta", "refund", "Reintegro", "none", "none"),
+                ("c", "comida", stamp, "SETTLEMENT", -500, "ARS", "Almuerzo", "purchase", "Comida", "expense", ""),
+                ("d", "devolucion", stamp, "SETTLEMENT", 100, "ARS", "Vuelto", "refund", "Devoluciones", "reduces_expense", ""),
+                ("e", "rend", stamp, "SETTLEMENT", 16909, "ARS", "Rendimiento", "yield", "Ingreso financiero", "none", "income"),
+                ("f", "laboral-vuelta", stamp, "SETTLEMENT", 2000, "ARS", "Empresa", "transfer_in", "Laboral", "", "none"),
+            ])
+            self.db.execute("INSERT INTO cards VALUES('laboral','2026-12-02','71','ARS',2000,'Viaje','credit_card',1)")
+        data = monthly_data(self.db, "2026-12")
+        self.assertEqual(data["totals"], [{
+            "currency": "ARS", "total_cents": 400, "account_cents": 400, "matched_cents": 0, "to_add_cents": 0}])
+        self.assertEqual(sorted((row["category"], row["amount_cents"]) for row in data["categories"]),
+                         [("Comida", 500), ("Devoluciones", -100)])
+        self.assertEqual(data["other_movements"], [
+            {"currency": "ARS", "kind": "yield", "category": "Ingreso financiero", "net_cents": 16909}])
+        self.assertEqual(sorted((row["category"], row["net_cents"]) for row in data["non_personal_movements"]),
+                         [("Laboral", -2000), ("Laboral", 2000), ("Reintegro", 2000)])
+        report = monthly_report(self.db, "2026-12")
+        self.assertIn("sin impacto personal", report)
+        self.assertNotIn("| ARS | Laboral |", report.split("sin impacto personal")[0])
