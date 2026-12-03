@@ -86,7 +86,9 @@ category = "Inversiones"
 direction = "credit"
 ```
 
-Si ninguna regla coincide, un débito con referencia que empieza con `ccpaymentprod_` o `cctiprod-` se clasifica como pago de tarjeta. Un crédito `SETTLEMENT` se clasifica como rendimiento si trae un indicador explícito como `asset_management_gain` o si cumple la heurística. La heurística busca créditos `SETTLEMENT` sin descripción, contraparte ni referencia externa en una ventana de hora argentina. El último minuto se incluye completo y el tope se expresa en unidades de la moneda del movimiento. Al final, el fallback clasifica los créditos restantes como `transfer_in`. Los movimientos sin coincidencias quedan en `review`.
+Si ninguna regla coincide, un débito con referencia que empieza con `ccpaymentprod_` o `cctiprod-` se clasifica como pago de tarjeta. Un crédito `SETTLEMENT` se clasifica como rendimiento si trae un indicador explícito como `asset_management_gain` o si cumple la heurística. La heurística busca créditos `SETTLEMENT` sin descripción, contraparte ni referencia externa en una ventana de hora argentina. El último minuto se incluye completo y el tope se expresa en unidades de la moneda del movimiento. Si `impact_kind` trae otro valor, por ejemplo un desembolso, ese crédito no se toma como rendimiento. Un pago con dinero en cuenta que no coincide con ninguna regla queda sin clasificar. Al final, el fallback clasifica los créditos restantes como `transfer_in`. Los movimientos sin coincidencias quedan en `review`.
+
+El mes del informe es el de la fecha del movimiento en hora argentina. Mercado Pago suele acreditar el rendimiento del día anterior entre las 00:00 y las 02:59, así que el crédito del día 1 entra en el mes nuevo y el del día 1 del mes siguiente entra en ese mes. Importar dos veces el mismo movimiento no lo suma dos veces.
 
 El archivo inicial trae estas dos secciones activas. Si ya tenías un `rules.toml`, agregalas para habilitarlas. Podés desactivar cada una con `enabled = false`.
 
@@ -123,9 +125,23 @@ source_id,kind,category
 84001,transfer_out,Transferencias enviadas
 ```
 
-Usá el `SOURCE_ID` del reporte de MP. La clasificación se aplica a todos los movimientos existentes con ese ID y también a las filas nuevas con el mismo ID que aparezcan en un `sync` posterior. Las clasificaciones manuales, cargadas por CSV o con `review`, tienen prioridad sobre las reglas automáticas en `sync` y `reclassify`. Un cambio con `review` se aplica a la fila elegida. Para que las clasificaciones importadas con versiones anteriores también se apliquen a filas nuevas, volvé a importar el CSV.
+Usá el `SOURCE_ID` del reporte de MP. La clasificación se aplica a todos los movimientos existentes con ese ID y también a las filas nuevas con el mismo ID que aparezcan en un `sync` posterior. Las clasificaciones manuales, cargadas por CSV o con `review`, tienen prioridad sobre las reglas automáticas en `sync` y `reclassify`. Un cambio con `review` se aplica a la fila elegida hasta el próximo import. Para que las clasificaciones importadas con versiones anteriores también se apliquen a filas nuevas, volvé a importar el CSV.
 
-Si el CSV incluye un ID desconocido, un tipo inválido, una categoría vacía o clasificaciones contradictorias para un mismo ID, se descarta el lote completo.
+Si el CSV de tres columnas incluye un ID desconocido, un tipo inválido, una categoría vacía o clasificaciones contradictorias para un mismo ID, se descarta el lote completo.
+
+### Traé las clasificaciones confirmadas de AnalisisGastos
+
+AnalisisGastos sigue siendo la fuente mientras migrás. `sync` vuelve a leer sus clasificaciones confirmadas cuando `.mp-gastos/ag.toml` apunta a su SQLite o a un CSV exportado. Repetir el comando es seguro: actualiza las que cambiaron y no duplica movimientos.
+
+```toml
+path = "../AnalisisGastos/datos.sqlite3"
+```
+
+La ruta relativa se resuelve desde la carpeta del libro. También podés correr `mp-gastos import-classifications` sin argumentos para usar ese archivo, o pasarle el SQLite o el CSV directamente.
+
+La clave es el id de Mercado Pago (`source_movement_id` o `source_id`). De cada fila confirmada se toman `classification`, `category`, `impact_kind` (`none`, `expense`, `reduces_expense`; `pending` se omite) y, si está, `ordinary_income_impact`. Si la tabla tiene `confirmed`, `confirmado` o `status`, solo entran las filas confirmadas. Un id que todavía no está en mp-gastos queda guardado y se aplica cuando ese movimiento entra en un `sync`. Las filas sin id o sin clasificación se saltean.
+
+Un gasto con `impact_kind = none`, como los de categoría `Laboral`, no entra en el total de la cuenta. Un reintegro (`Reintegro`, `Reembolso` o un crédito con ese impacto) tampoco se cuenta como ingreso. El rendimiento sigue en otros movimientos aunque su impacto de gasto sea `none`.
 
 ## Conciliá con el resumen de tu tarjeta
 

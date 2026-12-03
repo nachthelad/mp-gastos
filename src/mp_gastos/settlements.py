@@ -164,18 +164,26 @@ def classify(row, rules):
             if YIELD_MARKER.search(normalize(row[field]).replace("_", " ").replace("-", " ")):
                 return "yield", "Rendimientos"
         heuristic = rules.yield_heuristic
-        if (heuristic and amount <= heuristic.max_cents
-                and not any(normalize(row[field]) for field in ("description", "counterparty", "external_reference"))):
-            clock = local_date(row["date"]).time().replace(second=0, microsecond=0)
-            if heuristic.start <= heuristic.end:
-                in_window = heuristic.start <= clock <= heuristic.end
-            else:
-                in_window = clock >= heuristic.start or clock <= heuristic.end
-            if in_window:
-                return "yield", heuristic.category
+        if _blank_settlement_yield(row, heuristic):
+            return "yield", heuristic.category
     if amount > 0 and rules.credit_fallback is not None:
         return "transfer_in", rules.credit_fallback
     return None, None
+
+
+def _blank_settlement_yield(row, heuristic):
+    """Night credits with no text are rendimientos, unless impact_kind names another operation."""
+    if heuristic is None or row["amount"] <= 0 or row["amount"] > heuristic.max_cents:
+        return False
+    if any(normalize(row[field]) for field in ("description", "counterparty", "external_reference")):
+        return False
+    impact = normalize(row["impact_kind"]).replace("_", " ").replace("-", " ")
+    if impact and not YIELD_MARKER.search(impact):
+        return False
+    clock = local_date(row["date"]).time().replace(second=0, microsecond=0)
+    if heuristic.start <= heuristic.end:
+        return heuristic.start <= clock <= heuristic.end
+    return clock >= heuristic.start or clock <= heuristic.end
 
 
 def impact_kind(data):
