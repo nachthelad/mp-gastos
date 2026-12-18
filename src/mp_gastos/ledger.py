@@ -6,10 +6,32 @@ from collections import Counter
 from contextlib import contextmanager
 
 from .ag import ClassificationBatch, configured_ag_path, load_classification_file
-from .settlements import (DEFAULT_RULES, DETAIL_FIELDS, KINDS, cents, classify, currency, local_date, month_end,
+from .settlements import (DEFAULT_RULES, DETAIL_FIELDS, KINDS, _classify_values, _compile_rules,
+                          _parse_report_records, cents, classify, currency, local_date, month_end,
                           movement_identity, parse_report)
 
 MONTHLY, DAILY = 1, 2
+_SQLITE_MAX_VARS = 30000 if sqlite3.sqlite_version_info >= (3, 32, 0) else 900
+_IN_CHUNK = min(10000, _SQLITE_MAX_VARS)
+_INSERT_CHUNK = min(1000, _SQLITE_MAX_VARS // 17)
+_REC_DETAIL_IDX = {
+    "description": (6, 1),
+    "external_reference": (7, 2),
+    "payment_method_type": (8, 3),
+    "counterparty": (9, 4),
+    "impact_kind": (10, 5),
+}
+_MOVEMENTS_INSERT_PREFIX = (
+    "INSERT INTO movements(identity,source,date,event,amount,currency,description,external_reference,"
+    "payment_method_type,counterparty,impact_kind,report_origin,kind,category,reviewed,"
+    "spending_impact,income_impact) VALUES "
+)
+_MOVEMENTS_ROW_PLACEHOLDER = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+_MOVEMENTS_UPDATE_SQL = (
+    "UPDATE movements SET description=?, external_reference=?, payment_method_type=?, "
+    "counterparty=?, impact_kind=?, report_origin=?, kind=?, category=?, reviewed=?, "
+    "spending_impact=?, income_impact=? WHERE identity=?"
+)
 MONTHLY_REPORTS = """
 CREATE TABLE IF NOT EXISTS monthly_reports (month TEXT PRIMARY KEY, end_at TEXT NOT NULL);
 """
@@ -65,6 +87,8 @@ def database(home, *, create=False):
     db = sqlite3.connect(path, timeout=60)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA cache_size=-16000")
+    db.execute("PRAGMA temp_store=MEMORY")
     try:
         with db:
             _upgrade_movements(db)
@@ -100,22 +124,63 @@ def _ensure_impact_columns(db):
     def names(table):
         return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
 
-    if names("movements"):
+    movement_cols = names("movements")
+    if movement_cols:
         for column in ("spending_impact", "income_impact"):
-            if column not in names("movements"):
+            if column not in movement_cols:
                 db.execute(f"ALTER TABLE movements ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-    if names("imported_classifications"):
+    imported_cols = names("imported_classifications")
+    if imported_cols:
         for column in ("spending_impact", "income_impact"):
-            if column not in names("imported_classifications"):
+            if column not in imported_cols:
                 db.execute(
                     f"ALTER TABLE imported_classifications ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+
+
+def _fetch_existing_chunk(cur, identities):
+    placeholders = ",".join("?" * len(identities))
+    return {
+        row[0]: row
+        for row in cur.execute(
+            "SELECT identity,description,external_reference,payment_method_type,counterparty,"
+            "impact_kind,report_origin,kind,category,reviewed,spending_impact,income_impact "
+            f"FROM movements WHERE identity IN ({placeholders})",
+            identities,
+        )
+    }
+
+
+def _fetch_imported_chunk(cur, sources):
+    placeholders = ",".join("?" * len(sources))
+    return {
+        row[0]: row
+        for row in cur.execute(
+            "SELECT source,kind,category,spending_impact,income_impact "
+            f"FROM imported_classifications WHERE source IN ({placeholders})",
+            sources,
+        )
+    }
+
+
+def _fetch_existing_movements(db, identities):
+    if not identities:
+        return {}
+    cur = db.cursor()
+    cur.row_factory = None
+    if cur.execute("SELECT 1 FROM movements LIMIT 1").fetchone() is None:
+        return {}
+    result = {}
+    for start in range(0, len(identities), _IN_CHUNK):
+        result.update(_fetch_existing_chunk(cur, identities[start:start + _IN_CHUNK]))
+    return result
 
 
 def import_report(db, payload, rules):
     import_reports(db, (payload,), rules)
 
 
-def import_reports(db, payloads, rules, *, daily=(), daily_month=None, monthly_end=None, enrich=None):
+def import_reports(db, payloads, rules, *, daily=(), daily_month=None, monthly_end=None, enrich=None,
+                   _after_write=None):
     if monthly_end is None:
         coverage = {}
     else:
@@ -125,75 +190,165 @@ def import_reports(db, payloads, rules, *, daily=(), daily_month=None, monthly_e
     movements = {}
     for reports, origin in ((daily, DAILY), (payloads, MONTHLY)):
         for payload in reports:
-            for row in parse_report(payload):
-                month = row["date"][:7]
+            for rec in _parse_report_records(payload):
+                month = rec[2][:7]
                 if origin == DAILY and daily_month is not None and month != daily_month:
                     continue
                 months.add(month)
                 if origin == MONTHLY and monthly_end is None and month not in coverage:
-                    coverage[month] = month_end(local_date(row["date"])).isoformat()
-                identity = row["identity"]
-                if identity in movements:
-                    prior = movements[identity]
-                    for field in DETAIL_FIELDS:
-                        row[field] = row[field] or prior[field]
-                    origin_flags = prior["report_origin"] | origin
+                    coverage[month] = month_end(local_date(rec[2])).isoformat()
+                identity = rec[0]
+                prior = movements.get(identity)
+                if prior is not None:
+                    if not rec[6]:
+                        rec[6] = prior[6]
+                    if not rec[7]:
+                        rec[7] = prior[7]
+                    if not rec[8]:
+                        rec[8] = prior[8]
+                    if not rec[9]:
+                        rec[9] = prior[9]
+                    if not rec[10]:
+                        rec[10] = prior[10]
+                    rec[11] = prior[11] | origin
                 else:
-                    origin_flags = origin
-                row["report_origin"] = origin_flags
-                movements[identity] = row
+                    rec[11] = origin
+                movements[identity] = rec
 
-    if enrich:
-        enrich_fields = ("counterparty", "impact_kind")
-        for row in movements.values():
-            if any(not row[field] for field in enrich_fields):
-                stored = db.execute("SELECT * FROM movements WHERE identity=?",
-                                    (row["identity"],)).fetchone()
-                if any(not row[field] and (not stored or not stored[field]) for field in enrich_fields):
-                    for field, value in enrich(row["source"]).items():
-                        row[field] = row[field] or (stored[field] if stored else "") or value
+    pre_existing = None
+    pre_ver = None
+    if enrich and movements:
+        if any(not rec[9] or not rec[10] for rec in movements.values()):
+            pre_ver = db.execute("PRAGMA data_version").fetchone()[0]
+            pre_existing = _fetch_existing_movements(db, list(movements))
+            for rec in movements.values():
+                if not rec[9] or not rec[10]:
+                    stored = pre_existing.get(rec[0])
+                    if ((not rec[9] and (stored is None or not stored[4]))
+                            or (not rec[10] and (stored is None or not stored[5]))):
+                        for field, value in enrich(rec[1]).items():
+                            idx = _REC_DETAIL_IDX.get(field)
+                            if idx is not None:
+                                ri, si = idx
+                                rec[ri] = rec[ri] or (stored[si] if stored is not None else "") or value
+
+    compiled = _compile_rules(rules) if movements else None
+    records = list(movements.values())
+    movements.clear()
 
     with db:
         db.execute("BEGIN IMMEDIATE")
-        db.executemany("""
-            INSERT INTO monthly_reports(month,end_at) VALUES (?,?)
-            ON CONFLICT(month) DO UPDATE SET end_at=excluded.end_at
-            WHERE julianday(excluded.end_at) > julianday(monthly_reports.end_at)
-        """, coverage.items())
-        for row in movements.values():
-            existing = db.execute("SELECT * FROM movements WHERE identity=?", (row["identity"],)).fetchone()
-            if existing:
-                for field in DETAIL_FIELDS:
-                    row[field] = row[field] or existing[field]
-                row["report_origin"] |= existing["report_origin"]
-            imported = db.execute(
-                "SELECT kind,category,spending_impact,income_impact FROM imported_classifications WHERE source=?",
-                (row["source"],)).fetchone()
-            manual = existing if existing and existing["reviewed"] else imported
-            if manual:
-                row["reviewed"] = 1
-                row["kind"], row["category"] = manual["kind"], manual["category"]
-                row["spending_impact"] = manual["spending_impact"]
-                row["income_impact"] = manual["income_impact"]
+        if coverage:
+            cov_items = list(coverage.items())
+            cov_placeholders = ",".join(["(?,?)"] * len(cov_items))
+            db.execute(
+                f"INSERT INTO monthly_reports(month,end_at) VALUES {cov_placeholders} "
+                "ON CONFLICT(month) DO UPDATE SET end_at=excluded.end_at "
+                "WHERE julianday(excluded.end_at) > julianday(monthly_reports.end_at)",
+                [value for pair in cov_items for value in pair],
+            )
+        if records:
+            cur = db.cursor()
+            cur.row_factory = None
+            reuse_pre = (
+                pre_existing is not None
+                and cur.execute("PRAGMA data_version").fetchone()[0] == pre_ver
+            )
+            if reuse_pre:
+                has_existing = bool(pre_existing)
             else:
-                row["reviewed"] = 0
-                row["kind"], row["category"] = classify(row, rules)
-                row["spending_impact"] = existing["spending_impact"] if existing else ""
-                row["income_impact"] = existing["income_impact"] if existing else ""
-            db.execute("""
-                INSERT INTO movements(identity,source,date,event,amount,currency,description,external_reference,
-                                      payment_method_type,counterparty,impact_kind,report_origin,kind,category,reviewed,
-                                      spending_impact,income_impact)
-                VALUES (:identity,:source,:date,:event,:amount,:currency,:description,:external_reference,
-                        :payment_method_type,:counterparty,:impact_kind,:report_origin,:kind,:category,:reviewed,
-                        :spending_impact,:income_impact)
-                ON CONFLICT(identity) DO UPDATE SET description=excluded.description,
-                    external_reference=excluded.external_reference, payment_method_type=excluded.payment_method_type,
-                    counterparty=excluded.counterparty, impact_kind=excluded.impact_kind,
-                    report_origin=excluded.report_origin,
-                    kind=excluded.kind, category=excluded.category, reviewed=excluded.reviewed,
-                    spending_impact=excluded.spending_impact, income_impact=excluded.income_impact
-            """, row)
+                pre_existing = None
+                has_existing = cur.execute("SELECT 1 FROM movements LIMIT 1").fetchone() is not None
+            has_imported = cur.execute("SELECT 1 FROM imported_classifications LIMIT 1").fetchone() is not None
+
+            cls_cache = {}
+            _classify = _classify_values
+            full_insert_sql = None
+            n_records = len(records)
+            for start in range(0, n_records, _INSERT_CHUNK):
+                end_idx = min(start + _INSERT_CHUNK, n_records)
+                chunk = records[start:end_idx]
+                records[start:end_idx] = [None] * (end_idx - start)
+
+                if reuse_pre:
+                    existing_map = pre_existing
+                elif has_existing:
+                    existing_map = _fetch_existing_chunk(cur, [r[0] for r in chunk])
+                else:
+                    existing_map = {}
+
+                if has_imported:
+                    src_list = list({r[1] for r in chunk if r[1]})
+                    imported_map = _fetch_imported_chunk(cur, src_list) if src_list else {}
+                else:
+                    imported_map = {}
+
+                _get_existing = existing_map.get
+                _get_imported = imported_map.get
+                to_insert_flat = []
+                insert_count = 0
+                to_update = []
+                for rec in chunk:
+                    identity, source, date, event, amount, code, desc, ext, pmt, cpty, imp, origin = rec
+                    ex = _get_existing(identity)
+                    if ex is not None:
+                        if not desc:
+                            desc = ex[1]
+                        if not ext:
+                            ext = ex[2]
+                        if not pmt:
+                            pmt = ex[3]
+                        if not cpty:
+                            cpty = ex[4]
+                        if not imp:
+                            imp = ex[5]
+                        origin |= ex[6]
+                    if ex is not None and ex[9]:
+                        reviewed = 1
+                        kind, category, spending_impact, income_impact = ex[7], ex[8], ex[10], ex[11]
+                    else:
+                        imported = _get_imported(source) if source else None
+                        if imported is not None:
+                            reviewed = 1
+                            kind, category, spending_impact, income_impact = (
+                                imported[1], imported[2], imported[3], imported[4]
+                            )
+                        else:
+                            reviewed = 0
+                            kind, category = _classify(
+                                event, amount, date, desc, ext, pmt, cpty, imp, compiled, cls_cache
+                            )
+                            if ex is not None:
+                                spending_impact, income_impact = ex[10], ex[11]
+                            else:
+                                spending_impact = income_impact = ""
+                    if ex is None:
+                        to_insert_flat.extend((
+                            identity, source, date, event, amount, code, desc, ext, pmt, cpty, imp,
+                            origin, kind, category, reviewed, spending_impact, income_impact,
+                        ))
+                        insert_count += 1
+                    elif (desc, ext, pmt, cpty, imp, origin, kind, category, reviewed,
+                          spending_impact, income_impact) != ex[1:]:
+                        to_update.append((
+                            desc, ext, pmt, cpty, imp, origin, kind, category, reviewed,
+                            spending_impact, income_impact, identity,
+                        ))
+                if insert_count:
+                    if insert_count == _INSERT_CHUNK:
+                        if full_insert_sql is None:
+                            full_insert_sql = (
+                                _MOVEMENTS_INSERT_PREFIX
+                                + ",".join([_MOVEMENTS_ROW_PLACEHOLDER] * _INSERT_CHUNK)
+                            )
+                        sql = full_insert_sql
+                    else:
+                        sql = _MOVEMENTS_INSERT_PREFIX + ",".join([_MOVEMENTS_ROW_PLACEHOLDER] * insert_count)
+                    cur.execute(sql, to_insert_flat)
+                if to_update:
+                    cur.executemany(_MOVEMENTS_UPDATE_SQL, to_update)
+        if _after_write is not None:
+            _after_write(db)
     return months
 
 
@@ -205,14 +360,24 @@ def daily_gap_count(db, month):
 
 
 def reclassify(db, rules):
+    compiled = _compile_rules(rules)
+    cls_cache = {}
     with db:
         db.execute("BEGIN IMMEDIATE")
+        cur = db.cursor()
+        cur.row_factory = None
         updates = []
-        for row in db.execute("SELECT * FROM movements WHERE NOT reviewed"):
-            kind, category = classify(row, rules)
-            if (kind, category) != (row["kind"], row["category"]):
-                updates.append((kind, category, row["id"]))
-        db.executemany("UPDATE movements SET kind=?, category=? WHERE id=?", updates)
+        for (row_id, event, amount, date, desc, ext, pmt, cpty, imp, old_kind, old_cat) in cur.execute(
+            "SELECT id,event,amount,date,description,external_reference,payment_method_type,"
+            "counterparty,impact_kind,kind,category FROM movements WHERE NOT reviewed"
+        ):
+            kind, category = _classify_values(
+                event, amount, date, desc, ext, pmt, cpty, imp, compiled, cls_cache
+            )
+            if (kind, category) != (old_kind, old_cat):
+                updates.append((kind, category, row_id))
+        if updates:
+            db.executemany("UPDATE movements SET kind=?, category=? WHERE id=?", updates)
     return len(updates)
 
 
@@ -253,31 +418,70 @@ def apply_configured_ag(db, home):
 def _apply_classifications(db, batch):
     if not isinstance(batch, ClassificationBatch):
         raise ValueError("Expected a classification batch.")
+    if not batch.rows:
+        return 0
     with db:
         db.execute("BEGIN IMMEDIATE")
-        count = 0
+        cur = db.cursor()
+        cur.row_factory = None
+        if batch.strict_unknown:
+            sources = [item.source for item in batch.rows]
+            known = set()
+            for start in range(0, len(sources), _IN_CHUNK):
+                chunk = sources[start:start + _IN_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                for (src,) in cur.execute(
+                    f"SELECT DISTINCT source FROM movements WHERE source IN ({placeholders})", chunk
+                ):
+                    known.add(src)
+            for item in batch.rows:
+                if item.source not in known:
+                    raise ValueError(f"Line {item.line}: unknown source ID.")
+
+        groups = {}
         for item in batch.rows:
-            movement = ["kind=?", "category=?", "reviewed=1"]
-            params = [item.kind, item.category]
-            stored = ["kind=excluded.kind", "category=excluded.category"]
-            if item.spending_impact is not None:
-                movement.append("spending_impact=?")
-                params.append(item.spending_impact)
-                stored.append("spending_impact=excluded.spending_impact")
-            if item.income_impact is not None:
-                movement.append("income_impact=?")
-                params.append(item.income_impact)
-                stored.append("income_impact=excluded.income_impact")
-            params.append(item.source)
-            result = db.execute(f"UPDATE movements SET {', '.join(movement)} WHERE source=?", params)
-            db.execute(f"""
-                INSERT INTO imported_classifications(source,kind,category,spending_impact,income_impact)
-                VALUES (?,?,?,?,?)
-                ON CONFLICT(source) DO UPDATE SET {', '.join(stored)}
-            """, (item.source, item.kind, item.category, item.spending_impact or "", item.income_impact or ""))
-            if not result.rowcount and batch.strict_unknown:
-                raise ValueError(f"Line {item.line}: unknown source ID.")
-            count += result.rowcount
+            mask = (item.spending_impact is not None, item.income_impact is not None)
+            groups.setdefault(mask, []).append(item)
+
+        count = 0
+        for (has_spend, has_inc), items in groups.items():
+            movement_cols = ["kind=?", "category=?", "reviewed=1"]
+            stored_cols = ["kind=excluded.kind", "category=excluded.category"]
+            if has_spend:
+                movement_cols.append("spending_impact=?")
+                stored_cols.append("spending_impact=excluded.spending_impact")
+            if has_inc:
+                movement_cols.append("income_impact=?")
+                stored_cols.append("income_impact=excluded.income_impact")
+
+            upd_params = []
+            ins_params = []
+            for item in items:
+                p = [item.kind, item.category]
+                if has_spend:
+                    p.append(item.spending_impact)
+                if has_inc:
+                    p.append(item.income_impact)
+                p.append(item.source)
+                upd_params.append(p)
+                ins_params.append((
+                    item.source, item.kind, item.category,
+                    item.spending_impact or "", item.income_impact or "",
+                ))
+
+            res = cur.executemany(f"UPDATE movements SET {', '.join(movement_cols)} WHERE source=?", upd_params)
+            count += res.rowcount
+
+            ic_chunk = min(1000, _SQLITE_MAX_VARS // 5)
+            ic_suffix = f" ON CONFLICT(source) DO UPDATE SET {', '.join(stored_cols)}"
+            for start in range(0, len(ins_params), ic_chunk):
+                part = ins_params[start:start + ic_chunk]
+                placeholders = ",".join(["(?,?,?,?,?)"] * len(part))
+                cur.execute(
+                    "INSERT INTO imported_classifications(source,kind,category,spending_impact,income_impact) "
+                    f"VALUES {placeholders}{ic_suffix}",
+                    [v for row in part for v in row],
+                )
     return count
 
 

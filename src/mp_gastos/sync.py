@@ -6,10 +6,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .client import CARD_TYPES, REPORT, MercadoPagoError, ready_files, report_task_id
-from .ledger import apply_configured_ag, import_reports
-from .settlements import ARGENTINA, REQUIRED, cents, currency, load_rules, local_date, month_end
+from .ledger import _SQLITE_MAX_VARS, apply_configured_ag, import_reports
+from .settlements import ARGENTINA, REQUIRED, _compile_rules, cents, currency, load_rules, local_date, month_end
 
 DEFAULT_WAIT = 180
+_CARD_INSERT_CHUNK = min(1000, _SQLITE_MAX_VARS // 7)
+_CARD_INSERT_PREFIX = "INSERT INTO cards(id,date,issuer,currency,paid,description,method) VALUES "
+_CARD_INSERT_SUFFIX = (
+    " ON CONFLICT(id) DO UPDATE SET date=excluded.date, issuer=excluded.issuer, "
+    "currency=excluded.currency, paid=excluded.paid, "
+    "description=excluded.description, method=excluded.method, active=1"
+)
 
 
 def month_start(month):
@@ -71,23 +78,58 @@ def _card_values(row, month):
             paid, row.get("description") or "", row["payment_type_id"])
 
 
+def _fetch_cards(client, payer, start, end):
+    month = start.strftime("%Y-%m")
+    begin, cutoff = api_date(start), api_date(end)
+    cards_by_id = {}
+    for method in CARD_TYPES:
+        for row in client.search_card_payments(payer, method, begin, cutoff):
+            values = _card_values(row, month)
+            if values is not None:
+                cards_by_id[values[0]] = values
+    return cards_by_id
+
+
+def _cards_unchanged(db, month, cards_by_id):
+    cur = db.cursor()
+    cur.row_factory = None
+    existing = {
+        row[0]: row
+        for row in cur.execute(
+            "SELECT id,date,issuer,currency,paid,description,method FROM cards "
+            "WHERE substr(date,1,7)=? AND active=1",
+            (month,),
+        )
+    }
+    return existing == cards_by_id
+
+
+def _write_cards(db, month, cards_by_id):
+    if _cards_unchanged(db, month, cards_by_id):
+        return
+    cur = db.cursor()
+    cur.row_factory = None
+    cur.execute("UPDATE cards SET active=0 WHERE substr(date,1,7)=? AND active=1", (month,))
+    if cards_by_id:
+        rows = list(cards_by_id.values())
+        for offset in range(0, len(rows), _CARD_INSERT_CHUNK):
+            part = rows[offset:offset + _CARD_INSERT_CHUNK]
+            placeholders = ",".join(["(?,?,?,?,?,?,?)"] * len(part))
+            cur.execute(
+                _CARD_INSERT_PREFIX + placeholders + _CARD_INSERT_SUFFIX,
+                [v for row in part for v in row],
+            )
+
+
 def sync_cards(db, client, payer, start, end):
     month = start.strftime("%Y-%m")
+    cards_by_id = _fetch_cards(client, payer, start, end)
+    if _cards_unchanged(db, month, cards_by_id):
+        return
     with db:
-        # Serialize each month snapshot. A failed second page rolls everything back.
+        # Serialize each month snapshot. A failed second page never touches the database.
         db.execute("BEGIN IMMEDIATE")
-        db.execute("UPDATE cards SET active=0 WHERE substr(date,1,7)=?", (month,))
-        for method in CARD_TYPES:
-            for row in client.search_card_payments(payer, method, api_date(start), api_date(end)):
-                values = _card_values(row, month)
-                if values is not None:
-                    db.execute("""
-                        INSERT INTO cards(id,date,issuer,currency,paid,description,method)
-                        VALUES(?,?,?,?,?,?,?)
-                        ON CONFLICT(id) DO UPDATE SET date=excluded.date, issuer=excluded.issuer,
-                            currency=excluded.currency, paid=excluded.paid,
-                            description=excluded.description, method=excluded.method, active=1
-                    """, values)
+        _write_cards(db, month, cards_by_id)
 
 
 def _same_end(left, right):
@@ -105,27 +147,42 @@ def _matches_window(report, begin, end):
         return False
 
 
-def _sync_settlement(db, client, start, end, rules, wait, enrich):
+def _sync_settlement(db, client, start, end, rules, wait, enrich, *, reports_box=None, pending_cards=None):
     month = start.strftime("%Y-%m")
     begin, cutoff = api_date(start), api_date(end)
-    reports = client.list_reports()
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        job = db.execute("SELECT * FROM jobs WHERE month=?", (month,)).fetchone()
-        if job and (not job["done"] or _same_end(job["end_at"], cutoff)):
-            task, cutoff = job["task"], job["end_at"]
+    if reports_box is None:
+        reports = client.list_reports()
+    else:
+        if reports_box[0] is None:
+            reports_box[0] = client.list_reports()
+        reports = reports_box[0]
+
+    job = db.execute("SELECT task,end_at,done FROM jobs WHERE month=?", (month,)).fetchone()
+    defer_job_insert = False
+    if job and (not job["done"] or _same_end(job["end_at"], cutoff)):
+        task, cutoff = job["task"], job["end_at"]
+    else:
+        # Recover a server-accepted POST even if the previous response was lost.
+        report = next((r for r in reports if _matches_window(r, begin, cutoff)
+                       and str(r.get("status")).lower() in ("processed", "available", "pending", "processing")
+                       and (report_task_id(r) or ready_files(r))), None)
+        if report:
+            task = report_task_id(report)
+            if ready_files(report):
+                # Already processed on server; record job atomically with the import.
+                defer_job_insert = True
         else:
-            # Recover a server-accepted POST even if the previous response was lost.
-            report = next((r for r in reports if _matches_window(r, begin, cutoff)
-                           and str(r.get("status")).lower() in ("processed", "available", "pending", "processing")
-                           and (report_task_id(r) or ready_files(r))), None)
-            if report:
-                task = report_task_id(report)
-            else:
-                response = client.create_report(begin_date=begin, end_date=cutoff)
-                task = report_task_id(response)
-            db.execute("INSERT OR REPLACE INTO jobs(month,task,end_at) VALUES(?,?,?)",
-                       (month, task, cutoff))
+            response = client.create_report(begin_date=begin, end_date=cutoff)
+            task = report_task_id(response)
+        if not defer_job_insert:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if pending_cards is not None:
+                    _write_cards(db, pending_cards[0], pending_cards[1])
+                    pending_cards = None
+                db.execute("INSERT OR REPLACE INTO jobs(month,task,end_at) VALUES(?,?,?)",
+                           (month, task, cutoff))
+
     deadline = time.monotonic() + wait
     report_id = None
     while True:
@@ -145,21 +202,37 @@ def _sync_settlement(db, client, start, end, rules, wait, enrich):
         state = str((ready or {}).get("status")).lower()
         files = ready_files(ready or {})
         if files:
+            def _finalize(conn):
+                if pending_cards is not None:
+                    _write_cards(conn, pending_cards[0], pending_cards[1])
+                if defer_job_insert:
+                    conn.execute("INSERT OR REPLACE INTO jobs(month,task,end_at,done) VALUES(?,?,?,1)",
+                                 (month, task, cutoff))
+                elif not (job and job["done"] and job["end_at"] == cutoff and job["task"] == task):
+                    conn.execute("UPDATE jobs SET done=1 WHERE month=? AND end_at=? AND task=?",
+                                 (month, cutoff, task))
+
             import_reports(db, (client.download_report(name) for name in files), rules,
-                           monthly_end=cutoff, enrich=enrich)
-            with db:
-                db.execute("UPDATE jobs SET done=1 WHERE month=? AND end_at=? AND task=?",
-                           (month, cutoff, task))
+                           monthly_end=cutoff, enrich=enrich, _after_write=_finalize)
             return "imported" if _same_end(cutoff, api_date(end)) else "catch_up"
         if state in ("failed", "error", "cancelled", "canceled"):
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if pending_cards is not None:
+                    _write_cards(db, pending_cards[0], pending_cards[1])
                 db.execute("DELETE FROM jobs WHERE month=? AND task=? AND end_at=?", (month, task, cutoff))
             raise MercadoPagoError("Report generation failed. Run sync again to retry.")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if pending_cards is not None and not _cards_unchanged(db, pending_cards[0], pending_cards[1]):
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    _write_cards(db, pending_cards[0], pending_cards[1])
             return "pending"
         time.sleep(min(2, remaining))
         reports = client.list_reports()
+        if reports_box is not None:
+            reports_box[0] = reports
 
 
 def sync(db, client, month, *, months=1, rules_path, wait=DEFAULT_WAIT, now=None):
@@ -167,19 +240,29 @@ def sync(db, client, month, *, months=1, rules_path, wait=DEFAULT_WAIT, now=None
         raise ValueError("Wait time must be nonnegative.")
     periods = list(windows(month, months, now or datetime.now(UTC)))
     rules = load_rules(rules_path)
+    _compile_rules(rules)
     apply_configured_ag(db, Path(rules_path).parent)
     payer = client.get_user_id()
-    with db:
-        db.execute("INSERT OR IGNORE INTO account VALUES(1,?)", (payer,))
-        if db.execute("SELECT payer FROM account").fetchone()[0] != payer:
-            raise ValueError("This ledger belongs to another account. Choose another data directory.")
+    stored_account = db.execute("SELECT payer FROM account").fetchone()
+    if stored_account is None:
+        with db:
+            db.execute("INSERT OR IGNORE INTO account VALUES(1,?)", (payer,))
+            if db.execute("SELECT payer FROM account").fetchone()[0] != payer:
+                raise ValueError("This ledger belongs to another account. Choose another data directory.")
+    elif stored_account[0] != payer:
+        raise ValueError("This ledger belongs to another account. Choose another data directory.")
     ensure_config(client)
     enrich = client.payment_enricher(payer)
+    reports_box = [None]
     result = {}
     for start, end in periods:
-        sync_cards(db, client, payer, start, end)
-        status = _sync_settlement(db, client, start, end, rules, wait, enrich)
+        period_month = start.strftime("%Y-%m")
+        cards_by_id = _fetch_cards(client, payer, start, end)
+        status = _sync_settlement(
+            db, client, start, end, rules, wait, enrich,
+            reports_box=reports_box, pending_cards=(period_month, cards_by_id),
+        )
         if status == "catch_up":
-            status = _sync_settlement(db, client, start, end, rules, wait, enrich)
-        result[start.strftime("%Y-%m")] = status
+            status = _sync_settlement(db, client, start, end, rules, wait, enrich, reports_box=reports_box)
+        result[period_month] = status
     return result
