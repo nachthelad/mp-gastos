@@ -203,11 +203,13 @@ with database(home) as db:
 ## Desarrollo
 
 ```console
-python -m pip install -e .
+python -m pip install -e ".[test]"
 python -m unittest discover -s tests -v
 python -m pip install build twine
 python -m build
 python -m twine check dist/*
 ```
+
+`python -m pip install .` instala solo la CLI y no agrega dependencias. Hypothesis está en el extra `test`: no lo necesitás para usar el programa. `tests/test_properties.py` fija la semilla (`derandomize`), apaga el límite de tiempo y usa 40 ejemplos en las funciones puras y 12 cuando abren SQLite, para que la corrida entre en CI. Esos tests usan datos inventados, no leen `.env` y no abren la red.
 
 Los tests usan fixtures inventados y transporte simulado. GitHub Actions prueba Linux y Windows y verifica el wheel y la distribución fuente. Licencia MIT.

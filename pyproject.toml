@@ -19,5 +19,9 @@ Repository = "https://github.com/nachthelad/mp-gastos"
 [project.scripts]
 mp-gastos = "mp_gastos.cli:main"
 
+# Test-only. `pip install .` stays dependency-free.
+[project.optional-dependencies]
+test = ["hypothesis>=6.112"]
+
 [tool.setuptools.package-data]
 mp_gastos = ["rules.toml"]
