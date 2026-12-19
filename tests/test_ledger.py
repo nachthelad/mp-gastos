@@ -11,7 +11,7 @@ from mp_gastos.cli import main
 from mp_gastos.ledger import (classify_movement, daily_gap_count, database, import_report, import_reports,
                              initialize, reconcile, review_queue)
 from mp_gastos.report import monthly_data, monthly_report
-from mp_gastos.settlements import load_rules
+from mp_gastos.settlements import load_rules, parse_report
 
 FIXTURE = Path(__file__).parent / "fixtures" / "settlement.csv"
 DAILY = FIXTURE.with_name("settlement-daily.csv")
@@ -466,3 +466,15 @@ category = "Retiros"
         report = monthly_report(self.db, "2026-12")
         self.assertIn("sin impacto personal", report)
         self.assertNotIn("| ARS | Laboral |", report.split("sin impacto personal")[0])
+
+    def test_iso_week_dates_normalize_to_calendar_dates(self):
+        payload = (
+            "SOURCE_ID;TRANSACTION_DATE;TRANSACTION_TYPE;SETTLEMENT_NET_AMOUNT;TRANSACTION_CURRENCY\n"
+            "95001;2026-W01-1T10:00:00-03:00;SETTLEMENT;-10.00;ARS\n"
+            "95002;2026-W01-1T11:00:00Z;SETTLEMENT;-20.00;ARS\n"
+        ).encode("utf-8")
+        rows = list(parse_report(payload))
+        self.assertEqual([r["date"] for r in rows], [
+            "2025-12-29T10:00:00-03:00",
+            "2025-12-29T08:00:00-03:00",
+        ])

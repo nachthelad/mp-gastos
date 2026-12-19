@@ -111,10 +111,16 @@ def _is_valid_day(day_text):
     ok = _VALID_DAYS.get(day_text)
     if ok is not None:
         return ok
-    try:
-        _date.fromisoformat(day_text)
-        ok = True
-    except ValueError:
+    if (len(day_text) == 10 and day_text[4] == "-" and day_text[7] == "-"
+            and day_text[:4].isascii() and day_text[:4].isdigit()
+            and day_text[5:7].isascii() and day_text[5:7].isdigit()
+            and day_text[8:10].isascii() and day_text[8:10].isdigit()):
+        try:
+            _date.fromisoformat(day_text)
+            ok = True
+        except ValueError:
+            ok = False
+    else:
         ok = False
     if len(_VALID_DAYS) < 4096:
         _VALID_DAYS[day_text] = ok

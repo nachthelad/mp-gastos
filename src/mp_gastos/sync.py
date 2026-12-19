@@ -150,89 +150,112 @@ def _matches_window(report, begin, end):
 def _sync_settlement(db, client, start, end, rules, wait, enrich, *, reports_box=None, pending_cards=None):
     month = start.strftime("%Y-%m")
     begin, cutoff = api_date(start), api_date(end)
-    if reports_box is None:
-        reports = client.list_reports()
-    else:
-        if reports_box[0] is None:
-            reports_box[0] = client.list_reports()
-        reports = reports_box[0]
-
-    job = db.execute("SELECT task,end_at,done FROM jobs WHERE month=?", (month,)).fetchone()
     defer_job_insert = False
-    if job and (not job["done"] or _same_end(job["end_at"], cutoff)):
-        task, cutoff = job["task"], job["end_at"]
-    else:
-        # Recover a server-accepted POST even if the previous response was lost.
-        report = next((r for r in reports if _matches_window(r, begin, cutoff)
-                       and str(r.get("status")).lower() in ("processed", "available", "pending", "processing")
-                       and (report_task_id(r) or ready_files(r))), None)
-        if report:
-            task = report_task_id(report)
-            if ready_files(report):
-                # Already processed on server; record job atomically with the import.
-                defer_job_insert = True
-        else:
-            response = client.create_report(begin_date=begin, end_date=cutoff)
-            task = report_task_id(response)
-        if not defer_job_insert:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                if pending_cards is not None:
-                    _write_cards(db, pending_cards[0], pending_cards[1])
-                    pending_cards = None
+    task = ""
+
+    def _flush_deferred():
+        nonlocal pending_cards, defer_job_insert
+        need_cards = pending_cards is not None and not _cards_unchanged(db, pending_cards[0], pending_cards[1])
+        if not need_cards and not defer_job_insert:
+            pending_cards = None
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if need_cards:
+                _write_cards(db, pending_cards[0], pending_cards[1])
+            if defer_job_insert:
                 db.execute("INSERT OR REPLACE INTO jobs(month,task,end_at) VALUES(?,?,?)",
                            (month, task, cutoff))
+        pending_cards = None
+        defer_job_insert = False
 
-    deadline = time.monotonic() + wait
-    report_id = None
-    while True:
-        ready = next((r for r in reports if (_matches_window(r, begin, cutoff)
-                      or (task and report_task_id(r) == task)
-                      or (report_id and str(r.get("report_id") or r.get("id")) == report_id))
-                      and ready_files(r)), None)
-        if not ready and task:
-            try:
-                ready = client.get_report_task(task)
-                if ready.get("report_id"):
-                    report_id = str(ready["report_id"])
-            except MercadoPagoError as exc:
-                if exc.status != 404:
-                    raise
-                ready = None
-        state = str((ready or {}).get("status")).lower()
-        files = ready_files(ready or {})
-        if files:
-            def _finalize(conn):
-                if pending_cards is not None:
-                    _write_cards(conn, pending_cards[0], pending_cards[1])
-                if defer_job_insert:
-                    conn.execute("INSERT OR REPLACE INTO jobs(month,task,end_at,done) VALUES(?,?,?,1)",
-                                 (month, task, cutoff))
-                elif not (job and job["done"] and job["end_at"] == cutoff and job["task"] == task):
-                    conn.execute("UPDATE jobs SET done=1 WHERE month=? AND end_at=? AND task=?",
-                                 (month, cutoff, task))
+    try:
+        if reports_box is None:
+            reports = client.list_reports()
+        else:
+            if reports_box[0] is None:
+                reports_box[0] = client.list_reports()
+            reports = reports_box[0]
 
-            import_reports(db, (client.download_report(name) for name in files), rules,
-                           monthly_end=cutoff, enrich=enrich, _after_write=_finalize)
-            return "imported" if _same_end(cutoff, api_date(end)) else "catch_up"
-        if state in ("failed", "error", "cancelled", "canceled"):
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                if pending_cards is not None:
-                    _write_cards(db, pending_cards[0], pending_cards[1])
-                db.execute("DELETE FROM jobs WHERE month=? AND task=? AND end_at=?", (month, task, cutoff))
-            raise MercadoPagoError("Report generation failed. Run sync again to retry.")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if pending_cards is not None and not _cards_unchanged(db, pending_cards[0], pending_cards[1]):
+        job = db.execute("SELECT task,end_at,done FROM jobs WHERE month=?", (month,)).fetchone()
+        if job and (not job["done"] or _same_end(job["end_at"], cutoff)):
+            task, cutoff = job["task"], job["end_at"]
+        else:
+            # Recover a server-accepted POST even if the previous response was lost.
+            report = next((r for r in reports if _matches_window(r, begin, cutoff)
+                           and str(r.get("status")).lower() in ("processed", "available", "pending", "processing")
+                           and (report_task_id(r) or ready_files(r))), None)
+            if report:
+                task = report_task_id(report)
+                if ready_files(report):
+                    # Already processed on server; record job atomically with the import.
+                    defer_job_insert = True
+            else:
+                response = client.create_report(begin_date=begin, end_date=cutoff)
+                task = report_task_id(response)
+            if not defer_job_insert:
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    _write_cards(db, pending_cards[0], pending_cards[1])
-            return "pending"
-        time.sleep(min(2, remaining))
-        reports = client.list_reports()
-        if reports_box is not None:
-            reports_box[0] = reports
+                    if pending_cards is not None:
+                        _write_cards(db, pending_cards[0], pending_cards[1])
+                        pending_cards = None
+                    db.execute("INSERT OR REPLACE INTO jobs(month,task,end_at) VALUES(?,?,?)",
+                               (month, task, cutoff))
+
+        deadline = time.monotonic() + wait
+        report_id = None
+        while True:
+            ready = next((r for r in reports if (_matches_window(r, begin, cutoff)
+                          or (task and report_task_id(r) == task)
+                          or (report_id and str(r.get("report_id") or r.get("id")) == report_id))
+                          and ready_files(r)), None)
+            if not ready and task:
+                try:
+                    ready = client.get_report_task(task)
+                    if ready.get("report_id"):
+                        report_id = str(ready["report_id"])
+                except MercadoPagoError as exc:
+                    if exc.status != 404:
+                        raise
+                    ready = None
+            state = str((ready or {}).get("status")).lower()
+            files = ready_files(ready or {})
+            if files:
+                def _finalize(conn):
+                    if pending_cards is not None:
+                        _write_cards(conn, pending_cards[0], pending_cards[1])
+                    if defer_job_insert:
+                        conn.execute("INSERT OR REPLACE INTO jobs(month,task,end_at,done) VALUES(?,?,?,1)",
+                                     (month, task, cutoff))
+                    elif not (job and job["done"] and job["end_at"] == cutoff and job["task"] == task):
+                        conn.execute("UPDATE jobs SET done=1 WHERE month=? AND end_at=? AND task=?",
+                                     (month, cutoff, task))
+
+                import_reports(db, (client.download_report(name) for name in files), rules,
+                               monthly_end=cutoff, enrich=enrich, _after_write=_finalize)
+                pending_cards = None
+                defer_job_insert = False
+                return "imported" if _same_end(cutoff, api_date(end)) else "catch_up"
+            if state in ("failed", "error", "cancelled", "canceled"):
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if pending_cards is not None:
+                        _write_cards(db, pending_cards[0], pending_cards[1])
+                    db.execute("DELETE FROM jobs WHERE month=? AND task=? AND end_at=?", (month, task, cutoff))
+                pending_cards = None
+                defer_job_insert = False
+                raise MercadoPagoError("Report generation failed. Run sync again to retry.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _flush_deferred()
+                return "pending"
+            time.sleep(min(2, remaining))
+            reports = client.list_reports()
+            if reports_box is not None:
+                reports_box[0] = reports
+    except Exception:
+        _flush_deferred()
+        raise
 
 
 def sync(db, client, month, *, months=1, rules_path, wait=DEFAULT_WAIT, now=None):

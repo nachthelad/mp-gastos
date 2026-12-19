@@ -293,3 +293,32 @@ category = "Inversiones"
         with self.assertRaises(MercadoPagoError) as raised:
             MercadoPagoClient(opener=fail).get_user_id()
         self.assertNotIn("fixture-only", str(raised.exception))
+
+    def test_report_failure_still_persists_updated_cards_and_deferred_job(self):
+        # 1. Deferred job insert (ready report discovered in list_reports) + download_report failure
+        self.server.list_rows = [self.server.fixtures["list_processed"]]
+        self.server.cards[0]["transaction_details"]["total_paid_amount"] = "30.00"
+        with patch.object(self.client, "download_report", side_effect=MercadoPagoError("download failed", status=500)):
+            with self.assertRaisesRegex(MercadoPagoError, "download failed"):
+                self.run_sync()
+        self.assertEqual(self.db.execute("SELECT paid FROM cards WHERE id='71002'").fetchone()[0], 3000)
+        self.assertEqual(tuple(self.db.execute("SELECT task,done FROM jobs WHERE month='2026-04'").fetchone()),
+                         ("301", 0))
+
+        # 2. Reused existing job + updated cards + import_reports failure (invalid CSV)
+        self.server.cards[0]["transaction_details"]["total_paid_amount"] = "41.25"
+        with patch.object(self.client, "download_report", return_value=b"bad headers"):
+            with self.assertRaisesRegex(ValueError, "headers"):
+                self.run_sync()
+        self.assertEqual(self.db.execute("SELECT paid FROM cards WHERE id='71002'").fetchone()[0], 4125)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM movements").fetchone()[0], 0)
+        self.assertEqual(tuple(self.db.execute("SELECT task,done FROM jobs WHERE month='2026-04'").fetchone()),
+                         ("301", 0))
+
+        # 3. Reused existing job + updated cards + get_report_task failure
+        self.server.list_rows = []
+        self.server.cards[0]["transaction_details"]["total_paid_amount"] = "45.00"
+        with patch.object(self.client, "get_report_task", side_effect=MercadoPagoError("task failed", status=500)):
+            with self.assertRaisesRegex(MercadoPagoError, "task failed"):
+                self.run_sync()
+        self.assertEqual(self.db.execute("SELECT paid FROM cards WHERE id='71002'").fetchone()[0], 4500)
